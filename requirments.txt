@@ -1,7 +1,0 @@
-<<<<<<< HEAD
-requests
-beautifulsoup4
-=======
-requests
-beautifulsoup4
->>>>>>> 3452efe (add xinhua daily full files)
