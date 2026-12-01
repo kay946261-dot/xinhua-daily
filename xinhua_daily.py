@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-新华社每日简报（近 N 天版 · 摘要 400 字）
-流程：抓首页列表 -> 进详情页取「发布时间+摘要」-> 只留近 N 天 -> 按时间倒序 -> 发邮件
+新华社每日简报（大模型总结版）
+流程：抓首页列表 -> 进详情页取正文 -> DeepSeek 总结 -> 只留近 N 天 -> 发邮件
 依赖：requests, beautifulsoup4
 """
 import os
 import re
+import json
 import smtplib
 import datetime
 from email.mime.text import MIMEText
@@ -22,6 +23,10 @@ SMTP_PASS = os.getenv("SMTP_PASS", "")
 MAIL_FROM = os.getenv("MAIL_FROM", SMTP_USER)
 MAIL_TO   = os.getenv("MAIL_TO", "")
 
+# ★ 大模型 API Key（从环境变量读，不用在这里填）
+DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
+DEEPSEEK_API_URL = "https://api.deepseek.com/v1/chat/completions"
+
 HEADERS = {
     "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                    "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -30,22 +35,20 @@ HEADERS = {
 }
 
 HOME_URL       = "https://www.news.cn/"
-MAX_ITEMS      = 100
-MAX_DAYS       = 1          # 近 2 天（含今天）；只要当天设 1
+MAX_ITEMS      = 15
+MAX_DAYS       = 2
 DETAIL_TIMEOUT = 10
-SUMMARY_LEN    = 400        # 摘要上限 400 字，超长自动加省略号
+MAX_BODY_CHARS = 1500   # 喂给模型的正文上限
 
 
 # ---------------- 工具 ----------------
 def clean_text(s):
-    """去 pagebreak、合并空白"""
     s = re.sub(r"\s*pagebreak\s*", "", s)
     s = re.sub(r"\s+", " ", s).strip()
     return s
 
 
 def parse_pub_date(pub):
-    """从时间串抠日期，失败返回 None"""
     if not pub:
         return None
     m = re.search(r"(20\d{2})[-年./](\d{1,2})[-月./](\d{1,2})", pub)
@@ -84,7 +87,7 @@ def fetch_list(limit=40):
     return items
 
 
-# ---------------- 2. 详情页：发布时间 + 摘要（去重防循环） ----------------
+# ---------------- 2. 详情页：发布时间 + 正文 ----------------
 def fetch_detail(link):
     try:
         session = requests.Session()
@@ -93,7 +96,7 @@ def fetch_detail(link):
         r.encoding = r.apparent_encoding
         soup = BeautifulSoup(r.text, "html.parser")
 
-        # ---- 发布时间 ----
+        # 发布时间
         pub = ""
         for attr, key in [("property", "article:published_time"),
                           ("name", "publishdate"),
@@ -117,7 +120,7 @@ def fetch_detail(link):
             if m:
                 pub = m.group(1).strip()
 
-        # ---- 正文摘要：容器优先 + 段落去重 ----
+        # 正文
         node = None
         for sel in ["#detail", ".detail", "article",
                     ".article-content", "#content", ".content"]:
@@ -134,34 +137,55 @@ def fetch_detail(link):
             t = clean_text(p.get_text())
             if len(t) < 10:
                 continue
-            key = t[:80]          # 段落指纹
+            key = t[:80]
             if key in seen:
                 continue
             seen.add(key)
             paras.append(t)
 
-        body = " ".join(paras)
-
-        # 整段循环兜底：前半段在全文出现多次就截断
-        if len(body) > 200:
-            half = body[: len(body) // 2]
-            if half and body.count(half) > 1:
-                body = half
-
-        # 超长加省略号
-        if len(body) > SUMMARY_LEN:
-            body = body[:SUMMARY_LEN].rstrip() + "…"
-        elif not body:
-            body = "（无摘要）"
-
-        return pub, body
+        body = " ".join(paras)[:MAX_BODY_CHARS]
+        return pub, body or ""
 
     except Exception as e:
         print(f"[warn] detail fail {link}: {e}")
-        return "", "（无摘要）"
+        return "", ""
 
 
-# ---------------- 3. 邮件模板 ----------------
+# ---------------- 3. 大模型总结 ----------------
+def summarize(text):
+    """调 DeepSeek 总结，失败自动降级用原文"""
+    if not DEEPSEEK_API_KEY or len(text) < 50:
+        return text
+
+    payload = {
+        "model": "deepseek-chat",
+        "messages": [
+            {"role": "system", "content": "你是一个新闻编辑，请把下面这篇新闻总结成 2-3 句中文，保留关键人物、事件和结果，不要加开场白。"},
+            {"role": "user", "content": text}
+        ],
+        "max_tokens": 200,
+        "temperature": 0.3,
+    }
+
+    try:
+        r = requests.post(
+            DEEPSEEK_API_URL,
+            headers={
+                "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
+                "Content-Type": "application/json"
+            },
+            json=payload,
+            timeout=20
+        )
+        r.raise_for_status()
+        result = r.json()
+        return result["choices"][0]["message"]["content"].strip()
+    except Exception as e:
+        print(f"[warn] summarize fail: {e}")
+        return text
+
+
+# ---------------- 4. 邮件模板 ----------------
 def build_html(items, today):
     rows = ""
     for i, it in enumerate(items, 1):
@@ -176,7 +200,7 @@ def build_html(items, today):
     return f"""<html><body style="font-family:-apple-system,'Microsoft YaHei',sans-serif;max-width:680px;margin:0 auto;padding:16px">
       <h2 style="border-bottom:2px solid #c00;padding-bottom:8px">新华社每日简报 · {today}</h2>
       <ul style="padding:0">{rows}</ul>
-      <p style="color:#aaa;font-size:11px;margin-top:20px">本邮件由 GitHub Actions 自动发送 · 仅收录近 {MAX_DAYS} 天稿件</p>
+      <p style="color:#aaa;font-size:11px;margin-top:20px">本邮件由 GitHub Actions + DeepSeek 自动生成</p>
     </body></html>"""
 
 
@@ -209,20 +233,19 @@ def main():
     today_str = today.strftime("%Y-%m-%d")
 
     candidates = fetch_list(limit=40)
-    print(f"got {len(candidates)} candidates from home page")
+    print(f"got {len(candidates)} candidates")
 
     items, dropped = [], 0
     for title, link in candidates:
-        pub, summary = fetch_detail(link)
+        pub, body = fetch_detail(link)
         d = parse_pub_date(pub)
-        if d is None:
+        if d is None or (today - d).days > MAX_DAYS - 1:
             dropped += 1
-            print(f"  [drop] 无有效时间: {title[:24]} | pub={pub!r}")
             continue
-        if (today - d).days > MAX_DAYS - 1:
-            dropped += 1
-            print(f"  [drop] 过旧 {d}: {title[:24]}")
-            continue
+
+        # ★ 调大模型总结
+        summary = summarize(body)
+
         items.append({"title": title, "link": link,
                       "pub": pub, "summary": summary, "_d": d})
         print(f"  [keep] {d} | {title[:24]}")
@@ -232,10 +255,10 @@ def main():
 
     print(f"kept={len(items)}, dropped={dropped}")
     if not items:
-        print("no fresh items in recent days, skip sending")
+        print("no fresh items, skip")
         return
 
-    send_mail(f"新华社每日简报 {today_str}（近{MAX_DAYS}天 {len(items)} 条）",
+    send_mail(f"新华社每日简报 {today_str}（AI 总结 {len(items)} 条）",
               build_html(items, today_str),
               build_text(items, today_str))
 
