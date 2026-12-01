@@ -33,4 +33,4 @@ jobs:
           MAIL_FROM: ${{ secrets.SMTP_USER }}
           MAIL_TO: ${{ secrets.MAIL_TO }}
         run: |
-          python xinhua-daily.py
+          python xinhua_daily.py
