@@ -30,10 +30,10 @@ HEADERS = {
 }
 
 HOME_URL      = "https://www.news.cn/"   # 抓取入口（可换成具体频道页）
-MAX_ITEMS     = 15                       # 最多推送条数
-MAX_DAYS      = 2                        # 只要近 2 天（含今天）；设 1 = 只要当天
+MAX_ITEMS     = 100                       # 最多推送条数
+MAX_DAYS      = 1                        # 只要近 2 天（含今天）；设 1 = 只要当天
 DETAIL_TIMEOUT = 10
-SUMMARY_LEN   = 120
+SUMMARY_LEN   = 5000
 
 
 # ---------------- 工具：解析发布时间 ----------------
