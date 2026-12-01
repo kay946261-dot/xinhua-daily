@@ -35,10 +35,10 @@ HEADERS = {
 }
 
 HOME_URL       = "https://www.news.cn/"
-MAX_ITEMS      = 15
+MAX_ITEMS      = 100
 MAX_DAYS       = 2
 DETAIL_TIMEOUT = 10
-MAX_BODY_CHARS = 1500   # 喂给模型的正文上限
+MAX_BODY_CHARS = 10000   # 喂给模型的正文上限
 
 
 # ---------------- 工具 ----------------
