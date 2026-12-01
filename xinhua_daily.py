@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-新华社每日简报（近 N 天版）
+新华社每日简报（近 N 天版 · 摘要 400 字）
 流程：抓首页列表 -> 进详情页取「发布时间+摘要」-> 只留近 N 天 -> 按时间倒序 -> 发邮件
 依赖：requests, beautifulsoup4
 """
@@ -29,16 +29,23 @@ HEADERS = {
     "Accept-Language": "zh-CN,zh;q=0.9",
 }
 
-HOME_URL      = "https://www.news.cn/"   # 抓取入口（可换成具体频道页）
-MAX_ITEMS     = 100                       # 最多推送条数
-MAX_DAYS      = 1                        # 只要近 2 天（含今天）；设 1 = 只要当天
+HOME_URL       = "https://www.news.cn/"
+MAX_ITEMS      = 100
+MAX_DAYS       = 1          # 近 2 天（含今天）；只要当天设 1
 DETAIL_TIMEOUT = 10
-SUMMARY_LEN   = 5000
+SUMMARY_LEN    = 400        # 摘要上限 400 字，超长自动加省略号
 
 
-# ---------------- 工具：解析发布时间 ----------------
+# ---------------- 工具 ----------------
+def clean_text(s):
+    """去 pagebreak、合并空白"""
+    s = re.sub(r"\s*pagebreak\s*", "", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
 def parse_pub_date(pub):
-    """从任意格式时间串里抠出日期，失败返回 None"""
+    """从时间串抠日期，失败返回 None"""
     if not pub:
         return None
     m = re.search(r"(20\d{2})[-年./](\d{1,2})[-月./](\d{1,2})", pub)
@@ -52,7 +59,6 @@ def parse_pub_date(pub):
 
 # ---------------- 1. 首页列表 ----------------
 def fetch_list(limit=40):
-    """多抓一些候选（limit），后面按时间过滤后再截断到 MAX_ITEMS"""
     r = requests.get(HOME_URL, headers=HEADERS, timeout=15)
     r.encoding = r.apparent_encoding
     soup = BeautifulSoup(r.text, "html.parser")
@@ -78,13 +84,16 @@ def fetch_list(limit=40):
     return items
 
 
-# ---------------- 2. 详情页：发布时间 + 摘要 ----------------
-def fetch_detail(link, timeout=DETAIL_TIMEOUT):
+# ---------------- 2. 详情页：发布时间 + 摘要（去重防循环） ----------------
+def fetch_detail(link):
     try:
-        r = requests.get(link, headers=HEADERS, timeout=timeout)
+        session = requests.Session()
+        session.headers.update(HEADERS)
+        r = session.get(link, timeout=DETAIL_TIMEOUT)
         r.encoding = r.apparent_encoding
         soup = BeautifulSoup(r.text, "html.parser")
 
+        # ---- 发布时间 ----
         pub = ""
         for attr, key in [("property", "article:published_time"),
                           ("name", "publishdate"),
@@ -108,22 +117,45 @@ def fetch_detail(link, timeout=DETAIL_TIMEOUT):
             if m:
                 pub = m.group(1).strip()
 
-        body = ""
+        # ---- 正文摘要：容器优先 + 段落去重 ----
+        node = None
         for sel in ["#detail", ".detail", "article",
                     ".article-content", "#content", ".content"]:
-            node = soup.select_one(sel)
-            if node:
-                ps = [p.get_text(strip=True) for p in node.find_all("p")]
-                ps = [p for p in ps if len(p) > 10]
-                body = " ".join(ps)
+            n = soup.select_one(sel)
+            if n and len(n.get_text(strip=True)) > 30:
+                node = n
                 break
-        if not body:
-            ps = [p.get_text(strip=True) for p in soup.find_all("p")]
-            ps = [p for p in ps if len(p) > 10]
-            body = " ".join(ps)
-        body = body[:SUMMARY_LEN]
+        if node is None:
+            node = soup
 
-        return pub or "", (body or "（无摘要）")
+        seen = set()
+        paras = []
+        for p in node.find_all("p"):
+            t = clean_text(p.get_text())
+            if len(t) < 10:
+                continue
+            key = t[:80]          # 段落指纹
+            if key in seen:
+                continue
+            seen.add(key)
+            paras.append(t)
+
+        body = " ".join(paras)
+
+        # 整段循环兜底：前半段在全文出现多次就截断
+        if len(body) > 200:
+            half = body[: len(body) // 2]
+            if half and body.count(half) > 1:
+                body = half
+
+        # 超长加省略号
+        if len(body) > SUMMARY_LEN:
+            body = body[:SUMMARY_LEN].rstrip() + "…"
+        elif not body:
+            body = "（无摘要）"
+
+        return pub, body
+
     except Exception as e:
         print(f"[warn] detail fail {link}: {e}")
         return "", "（无摘要）"
@@ -139,7 +171,7 @@ def build_html(items, today):
             <b>{i}. <a href="{it['link']}" style="color:#1a4fa0;text-decoration:none">{it['title']}</a></b>
           </div>
           <div style="color:#999;font-size:12px;margin-top:2px">发布时间：{it['pub']}</div>
-          <div style="color:#333;font-size:13px;margin-top:4px;line-height:1.6">{it['summary']}…</div>
+          <div style="color:#333;font-size:13px;margin-top:4px;line-height:1.6">{it['summary']}</div>
         </li>"""
     return f"""<html><body style="font-family:-apple-system,'Microsoft YaHei',sans-serif;max-width:680px;margin:0 auto;padding:16px">
       <h2 style="border-bottom:2px solid #c00;padding-bottom:8px">新华社每日简报 · {today}</h2>
@@ -153,7 +185,7 @@ def build_text(items, today):
     for i, it in enumerate(items, 1):
         lines += [f"{i}. {it['title']}",
                   f"   发布时间：{it['pub']}",
-                  f"   摘要：{it['summary']}…",
+                  f"   摘要：{it['summary']}",
                   f"   链接：{it['link']}", ""]
     return "\n".join(lines)
 
@@ -195,7 +227,6 @@ def main():
                       "pub": pub, "summary": summary, "_d": d})
         print(f"  [keep] {d} | {title[:24]}")
 
-    # 按发布时间倒序（新的在前）
     items.sort(key=lambda x: (x["_d"], x["pub"]), reverse=True)
     items = items[:MAX_ITEMS]
 
