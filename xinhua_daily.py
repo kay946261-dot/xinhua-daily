@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-新华社每日简报：抓取首页要闻 -> 进详情页补「发布时间 + 摘要」 -> 邮件发送
-依赖：requests, beautifulsoup4（已写在 requirements.txt）
+新华社每日简报（近 N 天版）
+流程：抓首页列表 -> 进详情页取「发布时间+摘要」-> 只留近 N 天 -> 按时间倒序 -> 发邮件
+依赖：requests, beautifulsoup4
 """
 import os
 import re
@@ -13,7 +14,7 @@ from email.mime.multipart import MIMEMultipart
 import requests
 from bs4 import BeautifulSoup
 
-# ---------------- 配置（全部读环境变量 / GitHub Secrets） ----------------
+# ---------------- 配置 ----------------
 SMTP_HOST = os.getenv("SMTP_HOST", "smtp.163.com")
 SMTP_PORT = int(os.getenv("SMTP_PORT", "465"))
 SMTP_USER = os.getenv("SMTP_USER", "")
@@ -28,14 +29,30 @@ HEADERS = {
     "Accept-Language": "zh-CN,zh;q=0.9",
 }
 
-HOME_URL = "https://www.news.cn/"          # 新华网首页
-MAX_ITEMS = 100                             # 最多推送条数
+HOME_URL      = "https://www.news.cn/"   # 抓取入口（可换成具体频道页）
+MAX_ITEMS     = 15                       # 最多推送条数
+MAX_DAYS      = 2                        # 只要近 2 天（含今天）；设 1 = 只要当天
 DETAIL_TIMEOUT = 10
-SUMMARY_LEN = 1000                          # 摘要字数
+SUMMARY_LEN   = 120
 
 
-# ---------------- 1. 抓首页列表：[(title, link), ...] ----------------
-def fetch_list(limit=MAX_ITEMS):
+# ---------------- 工具：解析发布时间 ----------------
+def parse_pub_date(pub):
+    """从任意格式时间串里抠出日期，失败返回 None"""
+    if not pub:
+        return None
+    m = re.search(r"(20\d{2})[-年./](\d{1,2})[-月./](\d{1,2})", pub)
+    if not m:
+        return None
+    try:
+        return datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+
+
+# ---------------- 1. 首页列表 ----------------
+def fetch_list(limit=40):
+    """多抓一些候选（limit），后面按时间过滤后再截断到 MAX_ITEMS"""
     r = requests.get(HOME_URL, headers=HEADERS, timeout=15)
     r.encoding = r.apparent_encoding
     soup = BeautifulSoup(r.text, "html.parser")
@@ -44,7 +61,6 @@ def fetch_list(limit=MAX_ITEMS):
     for a in soup.find_all("a", href=True):
         title = a.get_text(strip=True)
         href = a["href"].strip()
-        # 只要详情页链接，长度太短/导航类的跳过
         if len(title) < 8 or not re.search(r"/\d{6,}", href):
             continue
         if href.startswith("//"):
@@ -62,14 +78,13 @@ def fetch_list(limit=MAX_ITEMS):
     return items
 
 
-# ---------------- 2. 进详情页：发布时间 + 正文摘要 ----------------
+# ---------------- 2. 详情页：发布时间 + 摘要 ----------------
 def fetch_detail(link, timeout=DETAIL_TIMEOUT):
     try:
         r = requests.get(link, headers=HEADERS, timeout=timeout)
         r.encoding = r.apparent_encoding
         soup = BeautifulSoup(r.text, "html.parser")
 
-        # 发布时间：meta 优先 -> 常见 class -> 正则兜底
         pub = ""
         for attr, key in [("property", "article:published_time"),
                           ("name", "publishdate"),
@@ -93,7 +108,6 @@ def fetch_detail(link, timeout=DETAIL_TIMEOUT):
             if m:
                 pub = m.group(1).strip()
 
-        # 正文摘要：优先正文容器里的前几段
         body = ""
         for sel in ["#detail", ".detail", "article",
                     ".article-content", "#content", ".content"]:
@@ -109,13 +123,13 @@ def fetch_detail(link, timeout=DETAIL_TIMEOUT):
             body = " ".join(ps)
         body = body[:SUMMARY_LEN]
 
-        return pub or "—", (body or "（无摘要）")
+        return pub or "", (body or "（无摘要）")
     except Exception as e:
         print(f"[warn] detail fail {link}: {e}")
-        return "—", "（无摘要）"
+        return "", "（无摘要）"
 
 
-# ---------------- 3. 拼邮件正文 ----------------
+# ---------------- 3. 邮件模板 ----------------
 def build_html(items, today):
     rows = ""
     for i, it in enumerate(items, 1):
@@ -130,22 +144,20 @@ def build_html(items, today):
     return f"""<html><body style="font-family:-apple-system,'Microsoft YaHei',sans-serif;max-width:680px;margin:0 auto;padding:16px">
       <h2 style="border-bottom:2px solid #c00;padding-bottom:8px">新华社每日简报 · {today}</h2>
       <ul style="padding:0">{rows}</ul>
-      <p style="color:#aaa;font-size:11px;margin-top:20px">本邮件由 GitHub Actions 自动发送</p>
+      <p style="color:#aaa;font-size:11px;margin-top:20px">本邮件由 GitHub Actions 自动发送 · 仅收录近 {MAX_DAYS} 天稿件</p>
     </body></html>"""
 
 
 def build_text(items, today):
     lines = [f"新华社每日简报 · {today}", ""]
     for i, it in enumerate(items, 1):
-        lines.append(f"{i}. {it['title']}")
-        lines.append(f"   发布时间：{it['pub']}")
-        lines.append(f"   摘要：{it['summary']}…")
-        lines.append(f"   链接：{it['link']}")
-        lines.append("")
+        lines += [f"{i}. {it['title']}",
+                  f"   发布时间：{it['pub']}",
+                  f"   摘要：{it['summary']}…",
+                  f"   链接：{it['link']}", ""]
     return "\n".join(lines)
 
 
-# ---------------- 4. 发邮件 ----------------
 def send_mail(subject, html, text):
     msg = MIMEMultipart("alternative")
     msg["Subject"] = subject
@@ -153,7 +165,6 @@ def send_mail(subject, html, text):
     msg["To"] = MAIL_TO
     msg.attach(MIMEText(text, "plain", "utf-8"))
     msg.attach(MIMEText(html, "html", "utf-8"))
-
     with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT) as s:
         s.login(SMTP_USER, SMTP_PASS)
         s.sendmail(MAIL_FROM, [x.strip() for x in MAIL_TO.split(",")], msg.as_string())
@@ -162,23 +173,40 @@ def send_mail(subject, html, text):
 
 # ---------------- 主流程 ----------------
 def main():
-    today = datetime.datetime.now().strftime("%Y-%m-%d")
-    pairs = fetch_list()
-    print(f"got {len(pairs)} items from home page")
+    today = datetime.datetime.now().date()
+    today_str = today.strftime("%Y-%m-%d")
 
-    items = []
-    for title, link in pairs:
+    candidates = fetch_list(limit=40)
+    print(f"got {len(candidates)} candidates from home page")
+
+    items, dropped = [], 0
+    for title, link in candidates:
         pub, summary = fetch_detail(link)
-        items.append({"title": title, "link": link, "pub": pub, "summary": summary})
-        print(f"  - {title[:30]} | {pub}")
+        d = parse_pub_date(pub)
+        if d is None:
+            dropped += 1
+            print(f"  [drop] 无有效时间: {title[:24]} | pub={pub!r}")
+            continue
+        if (today - d).days > MAX_DAYS - 1:
+            dropped += 1
+            print(f"  [drop] 过旧 {d}: {title[:24]}")
+            continue
+        items.append({"title": title, "link": link,
+                      "pub": pub, "summary": summary, "_d": d})
+        print(f"  [keep] {d} | {title[:24]}")
 
+    # 按发布时间倒序（新的在前）
+    items.sort(key=lambda x: (x["_d"], x["pub"]), reverse=True)
+    items = items[:MAX_ITEMS]
+
+    print(f"kept={len(items)}, dropped={dropped}")
     if not items:
-        print("no items, skip")
+        print("no fresh items in recent days, skip sending")
         return
 
-    html = build_html(items, today)
-    text = build_text(items, today)
-    send_mail(f"新华社每日简报 {today}", html, text)
+    send_mail(f"新华社每日简报 {today_str}（近{MAX_DAYS}天 {len(items)} 条）",
+              build_html(items, today_str),
+              build_text(items, today_str))
 
 
 if __name__ == "__main__":
