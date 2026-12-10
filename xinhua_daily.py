@@ -35,7 +35,7 @@ DEEPSEEK_URL     = "https://api.deepseek.com/v1/chat/completions"
 
 HOME_URL       = "https://www.news.cn/"     # 抓取入口
 MAX_CANDIDATES = 40        # 首页最多取多少条候选链接（越大越慢）
-MAX_ITEMS      = 15        # 邮件里最多放几条
+MAX_ITEMS      = 30        # 邮件里最多放几条
 MAX_DAYS       = 2         # 只保留近 N 天的新闻（含今天）
 MAX_BODY_CHARS = 1500      # 送给大模型的正文上限，省 token 也提速
 WORKERS        = 5         # 详情页并发数，5 比较温和，不容易被反爬
