@@ -1,10 +1,6 @@
 name: 新华社每日简报
 
 on:
-  schedule:
-    - cron: '30 7 * * *'
-    - cron: '17 11 * * *'
-    - cron: '23 22 * * *'
   workflow_dispatch:
 
 concurrency:
