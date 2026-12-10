@@ -1,5 +1,10 @@
 name: 新华社每日简报
 
+# 只保留手动触发 / 外部 API 触发（cron-job.org 走的就是这个入口）。
+# GitHub 自带的 schedule 已按需求移除，避免两边同时触发导致重复收信。
+# 需要恢复 GitHub 定时的话，在下面加回：
+#   schedule:
+#     - cron: "7 0 * * *"    # UTC 0:07 = 北京时间 8:07（错开整点，减少排队延迟）
 on:
   workflow_dispatch:
 
@@ -10,6 +15,7 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
+    timeout-minutes: 15          # 卡死时自动终止，别占着免费额度
     steps:
       - name: 拉取仓库代码
         uses: actions/checkout@v4
@@ -32,5 +38,14 @@ jobs:
           SMTP_PASS: ${{ secrets.SMTP_PASS }}
           MAIL_FROM: ${{ secrets.SMTP_USER }}
           MAIL_TO: ${{ secrets.MAIL_TO }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
         run: |
           python xinhua_daily.py
+
+      - name: 上传存档
+        if: always()             # 即使上一步失败也上传，方便看抓到了什么
+        uses: actions/upload-artifact@v4
+        with:
+          name: briefs-${{ github.run_number }}
+          path: briefs/
+          retention-days: 7
