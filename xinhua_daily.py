@@ -40,6 +40,7 @@ MAX_DAYS       = 2         # 只保留近 N 天的新闻（含今天）
 MAX_BODY_CHARS = 1500      # 送给大模型的正文上限，省 token 也提速
 WORKERS        = 5         # 详情页并发数，5 比较温和，不容易被反爬
 SAVE_LOCAL     = True      # 是否落一份 briefs/日期.json 存档
+DEBUG_RAW      = False     # True=把大模型原始返回写进 _debug_raw.txt（排查"像没调模型"时用）
 
 HEADERS = {
     "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -200,6 +201,9 @@ def summarize(title, body):
         "stream": False,
     }
 
+    key_state = "已配置" if DEEPSEEK_API_KEY else "【空！本条将走降级】"
+    body_len = len(body[:MAX_BODY_CHARS])
+    print(f"[ai] 调用 DeepSeek：{title[:24]}... 正文{body_len}字 | Key {key_state}")
     for i in range(3):
         try:
             r = requests.post(DEEPSEEK_URL,
@@ -207,10 +211,15 @@ def summarize(title, body):
                                        "Content-Type": "application/json"},
                               json=payload, timeout=30)
             if r.status_code == 200:
-                return r.json()["choices"][0]["message"]["content"].strip()
+                out = r.json()["choices"][0]["message"]["content"].strip()
+                if DEBUG_RAW:
+                    with open("_debug_raw.txt", "a", encoding="utf-8") as f:
+                        f.write(f"=== {title}\n{out}\n\n")
+                return out
             if r.status_code in (401, 402):
                 # 401=Key 错，402=余额不足，重试再多次也不会变，直接降级
-                print(f"[warn] deepseek auth/quota {r.status_code}，本条降级原文")
+                print(f"[warn] deepseek auth/quota {r.status_code}，本条降级原文"
+                      + ("（404 通常是模型名写错）" if r.status_code == 404 else ""))
                 return fallback
             time.sleep(2 ** i)          # 429/5xx 才值得退避重试
         except Exception as e:
